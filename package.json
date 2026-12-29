@@ -1,0 +1,12 @@
+{
+  "name": "timelock-multiuser-dapp",
+  "private": true,
+  "scripts": {
+    "compile": "npm --prefix contracts run compile",
+    "deploy": "npm --prefix contracts run deploy",
+    "verify": "npm --prefix contracts run verify",
+    "dev": "npm --prefix web run dev",
+    "build": "npm --prefix web run build",
+    "preview": "npm --prefix web run preview"
+  }
+}
