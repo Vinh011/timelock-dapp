@@ -14,11 +14,13 @@ import {
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  CalendarPlus,
   Check,
   Clock,
   Copy,
   ExternalLink,
   Lock as LockIcon,
+  PlusCircle,
   RefreshCw,
   Rocket,
   Search,
@@ -61,6 +63,7 @@ interface LockItem {
   amount: bigint;
   unlockTime: bigint;
   withdrawn: boolean;
+  onChainStatus?: string;
 }
 
 const DELAY_PRESETS = [
@@ -70,6 +73,14 @@ const DELAY_PRESETS = [
   { label: '1 ngày', seconds: 86400 },
   { label: '7 ngày', seconds: 604800 },
   { label: '30 ngày', seconds: 2592000 },
+];
+
+const EXTEND_PRESETS = [
+  { label: '+1 phút', seconds: 60 },
+  { label: '+5 phút', seconds: 300 },
+  { label: '+1 giờ', seconds: 3600 },
+  { label: '+1 ngày', seconds: 86400 },
+  { label: '+7 ngày', seconds: 604800 },
 ];
 
 function storageKeyForChain(chainId: number): string {
@@ -118,6 +129,11 @@ export default function App() {
   const [lookupResult, setLookupResult] = useState<LockItem | null>(null);
   const [lookupError, setLookupError] = useState<string>('');
 
+  // Inline owner action state per lock card (extendLock / depositMore)
+  const [openAction, setOpenAction] = useState<{ lockId: string; mode: 'extend' | 'deposit' } | null>(null);
+  const [extendSecDraft, setExtendSecDraft] = useState<string>('300');
+  const [depositAmtDraft, setDepositAmtDraft] = useState<string>('0.01');
+
   const [loadingData, setLoadingData] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err' | 'info'; text: string; tx?: Hash } | null>(
@@ -152,6 +168,7 @@ export default function App() {
     setAddressDraft(addr);
     setLookupResult(null);
     setLookupError('');
+    setOpenAction(null);
   }, [network]);
 
   // Listen to injected wallet changes
@@ -255,6 +272,19 @@ export default function App() {
             functionName: 'getLock',
             args: [id],
           });
+
+          let onChainStatus: string | undefined;
+          try {
+            onChainStatus = await publicClient.readContract({
+              address: addr,
+              abi: TIMELOCK_ABI,
+              functionName: 'getLockStatus',
+              args: [id],
+            });
+          } catch {
+            // fallback if interacting with an older deployed contract
+          }
+
           return {
             id,
             owner: data.owner,
@@ -262,6 +292,7 @@ export default function App() {
             amount: data.amount,
             unlockTime: data.unlockTime,
             withdrawn: data.withdrawn,
+            onChainStatus,
           };
         }),
       );
@@ -503,6 +534,94 @@ export default function App() {
     }
   };
 
+  const handleExtendLock = async (lockId: bigint) => {
+    if (!window.ethereum || !account || !contractAddress || !isAddress(contractAddress)) return;
+    const extraNum = Number(extendSecDraft);
+    if (!Number.isInteger(extraNum) || extraNum <= 0) {
+      setStatusMsg({ type: 'err', text: 'Thời gian gia hạn phải là số nguyên dương (giây).' });
+      return;
+    }
+    try {
+      setBusyAction(`extend-${lockId.toString()}`);
+      await ensureWalletOnNetwork();
+      const walletClient = createWalletClient({
+        account,
+        chain: network.chain,
+        transport: custom(window.ethereum),
+      });
+
+      setStatusMsg({ type: 'info', text: `Đang ký giao dịch gia hạn Lock #${lockId.toString()} thêm ${extraNum}s...` });
+      const hash = await walletClient.writeContract({
+        address: getAddress(contractAddress),
+        abi: TIMELOCK_ABI,
+        functionName: 'extendLock',
+        args: [lockId, BigInt(extraNum)],
+      });
+
+      setStatusMsg({ type: 'info', text: 'Đang chờ xác nhận gia hạn on-chain...', tx: hash });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error('extendLock bị revert.');
+
+      setStatusMsg({ type: 'ok', text: `Gia hạn Lock #${lockId.toString()} thêm ${formatCountdown(extraNum)} thành công!`, tx: hash });
+      setOpenAction(null);
+      await refreshChainData();
+      if (lookupResult && lookupResult.id === lockId) {
+        const updated = await fetchLockDetails(getAddress(contractAddress), [lockId]);
+        setLookupResult(updated[0] ?? null);
+      }
+    } catch (err) {
+      setStatusMsg({ type: 'err', text: extractErrorMessage(err) });
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleDepositMore = async (lockId: bigint) => {
+    if (!window.ethereum || !account || !contractAddress || !isAddress(contractAddress)) return;
+    let valueWei: bigint;
+    try {
+      valueWei = parseEther(depositAmtDraft.trim());
+      if (valueWei <= 0n) throw new Error('Số tiền nạp thêm phải lớn hơn 0.');
+    } catch {
+      setStatusMsg({ type: 'err', text: `Số lượng ${symbol} nạp thêm không hợp lệ.` });
+      return;
+    }
+    try {
+      setBusyAction(`deposit-${lockId.toString()}`);
+      await ensureWalletOnNetwork();
+      const walletClient = createWalletClient({
+        account,
+        chain: network.chain,
+        transport: custom(window.ethereum),
+      });
+
+      setStatusMsg({ type: 'info', text: `Đang ký giao dịch nạp thêm ${depositAmtDraft} ${symbol} vào Lock #${lockId.toString()}...` });
+      const hash = await walletClient.writeContract({
+        address: getAddress(contractAddress),
+        abi: TIMELOCK_ABI,
+        functionName: 'depositMore',
+        args: [lockId],
+        value: valueWei,
+      });
+
+      setStatusMsg({ type: 'info', text: 'Đang chờ xác nhận nạp thêm on-chain...', tx: hash });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error('depositMore bị revert.');
+
+      setStatusMsg({ type: 'ok', text: `Đã nạp thêm ${depositAmtDraft} ${symbol} vào Lock #${lockId.toString()}!`, tx: hash });
+      setOpenAction(null);
+      await refreshChainData();
+      if (lookupResult && lookupResult.id === lockId) {
+        const updated = await fetchLockDetails(getAddress(contractAddress), [lockId]);
+        setLookupResult(updated[0] ?? null);
+      }
+    } catch (err) {
+      setStatusMsg({ type: 'err', text: extractErrorMessage(err) });
+    } finally {
+      setBusyAction('');
+    }
+  };
+
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setLookupError('');
@@ -542,50 +661,67 @@ export default function App() {
   const needsContractSetup = !contractAddress || contractHasCode === false || showSetup;
 
   const renderLockCard = (item: LockItem) => {
+    const idStr = item.id.toString();
     const unlockSec = Number(item.unlockTime);
     const remaining = Math.max(0, unlockSec - nowSec);
     const isUnlocked = remaining === 0;
+    const derivedStatus = item.withdrawn ? 'WITHDRAWN' : isUnlocked ? 'UNLOCKED' : 'LOCKED';
     const isBeneficiary = Boolean(account && account.toLowerCase() === item.beneficiary.toLowerCase());
+    const isOwner = Boolean(account && account.toLowerCase() === item.owner.toLowerCase());
     const canWithdraw = isBeneficiary && isUnlocked && !item.withdrawn;
-    const isWithdrawing = busyAction === `withdraw-${item.id.toString()}`;
+    const canOwnerModify = isOwner && !item.withdrawn && !isUnlocked;
+
+    const isWithdrawing = busyAction === `withdraw-${idStr}`;
+    const isExtending = busyAction === `extend-${idStr}`;
+    const isDepositing = busyAction === `deposit-${idStr}`;
+    const isExtendOpen = openAction?.lockId === idStr && openAction.mode === 'extend';
+    const isDepositOpen = openAction?.lockId === idStr && openAction.mode === 'deposit';
 
     return (
       <div
-        key={item.id.toString()}
-        className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 transition hover:border-slate-700"
+        key={idStr}
+        className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 transition hover:border-slate-300 hover:shadow-sm"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-xs text-cyan-300">
-              Lock #{item.id.toString()}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-xs font-semibold text-sky-700">
+              Lock #{idStr}
             </span>
             {item.withdrawn ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
-                <Check className="h-3 w-3" /> Đã rút
+              <span className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-200/70 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                <Check className="h-3 w-3" /> WITHDRAWN • Đã rút
               </span>
             ) : isUnlocked ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
-                <Unlock className="h-3 w-3" /> Sẵn sàng rút
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
+                <Unlock className="h-3 w-3" /> UNLOCKED • Sẵn sàng rút
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs text-amber-300">
-                <Clock className="h-3 w-3" /> {formatCountdown(remaining)}
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700">
+                <Clock className="h-3 w-3" /> LOCKED • {formatCountdown(remaining)}
+              </span>
+            )}
+            {item.onChainStatus && (
+              <span
+                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500"
+                title="Trạng thái đọc trực tiếp từ getLockStatus(lockId)"
+              >
+                status: {item.onChainStatus || derivedStatus}
               </span>
             )}
           </div>
-          <div className="font-mono text-lg font-semibold text-white">
-            {formatTokenAmount(item.amount)} <span className="text-xs text-slate-400">{symbol}</span>
+          <div className="font-mono text-lg font-bold text-slate-900">
+            {formatTokenAmount(item.amount)} <span className="text-xs font-medium text-slate-500">{symbol}</span>
           </div>
         </div>
 
-        <div className="mt-3 grid gap-1.5 text-xs text-slate-400 sm:grid-cols-2">
+        <div className="mt-3 grid gap-1.5 text-xs text-slate-500 sm:grid-cols-2">
           <div>
             Người gửi:{' '}
             <a
               href={`${network.explorerUrl}/address/${item.owner}`}
               target="_blank"
               rel="noreferrer"
-              className="font-mono text-slate-200 hover:text-cyan-300"
+              className="font-mono font-medium text-slate-800 hover:text-sky-600"
             >
               {shortAddress(item.owner)}
             </a>
@@ -596,22 +732,130 @@ export default function App() {
               href={`${network.explorerUrl}/address/${item.beneficiary}`}
               target="_blank"
               rel="noreferrer"
-              className="font-mono text-slate-200 hover:text-cyan-300"
+              className="font-mono font-medium text-slate-800 hover:text-sky-600"
             >
               {shortAddress(item.beneficiary)}
             </a>
           </div>
           <div className="sm:col-span-2">
-            Thời điểm mở khóa: <span className="text-slate-200">{formatTimestamp(unlockSec)}</span>
+            Thời điểm mở khóa: <span className="font-medium text-slate-800">{formatTimestamp(unlockSec)}</span>
           </div>
         </div>
+
+        {/* Owner controls: extendLock & depositMore when LOCKED */}
+        {canOwnerModify && (
+          <div className="mt-3 border-t border-slate-200 pt-3">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={() =>
+                  setOpenAction(isExtendOpen ? null : { lockId: idStr, mode: 'extend' })
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  isExtendOpen
+                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-50/50'
+                }`}
+              >
+                <CalendarPlus className="h-3.5 w-3.5" />
+                Gia hạn (extendLock)
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={() =>
+                  setOpenAction(isDepositOpen ? null : { lockId: idStr, mode: 'deposit' })
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  isDepositOpen
+                    ? 'border-sky-300 bg-sky-50 text-sky-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:border-sky-300 hover:bg-sky-50/50'
+                }`}
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                Nạp thêm {symbol} (depositMore)
+              </button>
+            </div>
+
+            {isExtendOpen && (
+              <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
+                <div className="text-xs font-semibold text-amber-900">Gia hạn thêm thời gian khóa (giây)</div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {EXTEND_PRESETS.map((p) => (
+                    <button
+                      key={p.seconds}
+                      type="button"
+                      onClick={() => setExtendSecDraft(String(p.seconds))}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                        extendSecDraft === String(p.seconds)
+                          ? 'bg-amber-600 text-white'
+                          : 'border border-amber-200 bg-white text-amber-800 hover:bg-amber-100'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={extendSecDraft}
+                    onChange={(e) => setExtendSecDraft(e.target.value)}
+                    className="flex-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
+                    placeholder="Số giây gia hạn"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => handleExtendLock(item.id)}
+                    className="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    {isExtending ? 'Đang gia hạn...' : 'Xác nhận gia hạn'}
+                  </button>
+                </div>
+                {Number(extendSecDraft) > 0 && (
+                  <p className="mt-1.5 text-[11px] text-amber-800">
+                    Mở khóa mới dự kiến: <span className="font-mono font-semibold">{formatTimestamp(unlockSec + Math.floor(Number(extendSecDraft)))}</span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {isDepositOpen && (
+              <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50/70 p-3">
+                <div className="text-xs font-semibold text-sky-900">Nạp thêm {symbol} vào Lock #{idStr}</div>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={depositAmtDraft}
+                    onChange={(e) => setDepositAmtDraft(e.target.value)}
+                    className="flex-1 rounded-lg border border-sky-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                    placeholder={`Số lượng ${symbol}`}
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => handleDepositMore(item.id)}
+                    className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {isDepositing ? 'Đang nạp...' : `Nạp +${depositAmtDraft || '0'} ${symbol}`}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {canWithdraw && (
           <button
             type="button"
             disabled={Boolean(busyAction)}
             onClick={() => handleWithdraw(item.id)}
-            className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+            className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
           >
             <Unlock className="h-4 w-4" />
             {isWithdrawing ? 'Đang rút...' : `Rút ${formatTokenAmount(item.amount)} ${symbol}`}
@@ -624,15 +868,15 @@ export default function App() {
   return (
     <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 lg:py-10">
       {/* Header */}
-      <header className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+      <header className="flex flex-col gap-4 rounded-2xl border border-slate-200 bg-white/95 p-5 shadow-sm backdrop-blur sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-400 ring-1 ring-cyan-500/30">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-sky-200 bg-sky-50 text-sky-600">
             <ShieldCheck className="h-6 w-6" />
           </div>
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-white">TimeLock Multi-User Vault</h1>
-            <p className="text-xs text-slate-400">
-              Khóa {symbol} theo thời gian on-chain • Không cần trung gian
+            <h1 className="text-lg font-bold tracking-tight text-slate-900">TimeLock Multi-User Vault</h1>
+            <p className="text-xs text-slate-500">
+              Khóa, gia hạn &amp; nạp thêm {symbol} theo thời gian on-chain • Không cần trung gian
             </p>
           </div>
         </div>
@@ -644,7 +888,7 @@ export default function App() {
               const found = SUPPORTED_NETWORKS.find((n) => n.id === Number(e.target.value));
               if (found) setNetwork(found);
             }}
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 focus:border-cyan-500 focus:outline-none"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
           >
             {SUPPORTED_NETWORKS.map((net) => (
               <option key={net.id} value={net.id}>
@@ -656,7 +900,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowSetup((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 hover:border-slate-500"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             title="Cấu hình / Deploy Contract"
           >
             <Settings className="h-3.5 w-3.5" />
@@ -669,8 +913,8 @@ export default function App() {
               onClick={wrongWalletNetwork ? ensureWalletOnNetwork : refreshChainData}
               className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
                 wrongWalletNetwork
-                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
-                  : 'border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
+                  ? 'bg-amber-500 text-white hover:bg-amber-600'
+                  : 'border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
               }`}
             >
               <Wallet className="h-3.5 w-3.5" />
@@ -683,7 +927,7 @@ export default function App() {
               type="button"
               disabled={busyAction === 'connect'}
               onClick={connectWallet}
-              className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
             >
               <Wallet className="h-3.5 w-3.5" />
               {busyAction === 'connect' ? 'Đang kết nối...' : 'Kết nối ví'}
@@ -695,12 +939,12 @@ export default function App() {
       {/* Status banner */}
       {statusMsg && (
         <div
-          className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
+          className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             statusMsg.type === 'ok'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : statusMsg.type === 'err'
-                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
-                : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-200'
+                ? 'border-rose-200 bg-rose-50 text-rose-800'
+                : 'border-sky-200 bg-sky-50 text-sky-800'
           }`}
         >
           <span className="break-all">{statusMsg.text}</span>
@@ -719,14 +963,14 @@ export default function App() {
 
       {/* Contract setup / 1-click deploy */}
       {needsContractSetup && (
-        <section className="mt-5 rounded-2xl border border-cyan-500/30 bg-slate-900/90 p-5">
+        <section className="mt-5 rounded-2xl border border-sky-200 bg-gradient-to-b from-white to-sky-50/50 p-5 shadow-sm">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Rocket className="h-4 w-4 text-cyan-400" />
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <Rocket className="h-4 w-4 text-sky-600" />
                 Triển khai hoặc gắn địa chỉ TimeLock ({network.label})
               </h2>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-slate-500">
                 {contractHasCode === false
                   ? 'Địa chỉ hiện tại chưa có bytecode contract trên mạng này.'
                   : 'Nhập địa chỉ TimeLock đã deploy hoặc bấm Deploy để triển khai trực tiếp từ MetaMask (không cần lộ private key).'}
@@ -740,12 +984,12 @@ export default function App() {
               value={addressDraft}
               onChange={(e) => setAddressDraft(e.target.value)}
               placeholder="0x... địa chỉ TimeLock contract"
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
             />
             <button
               type="button"
               onClick={handleSaveContractAddress}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700"
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
             >
               Lưu địa chỉ
             </button>
@@ -753,7 +997,7 @@ export default function App() {
               type="button"
               disabled={busyAction === 'deploy'}
               onClick={handleDeployFromWallet}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
             >
               <Rocket className="h-3.5 w-3.5" />
               {busyAction === 'deploy' ? 'Đang deploy...' : 'Deploy bằng ví'}
@@ -764,78 +1008,78 @@ export default function App() {
 
       {/* Overview Stats */}
       <section className="mt-5 grid gap-4 sm:grid-cols-3">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-400">Contract đang kết nối</div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="text-xs text-slate-500">Contract đang kết nối</div>
           {contractAddress ? (
             <div className="mt-1.5 flex items-center gap-2">
-              <span className="font-mono text-sm font-semibold text-cyan-300">
+              <span className="font-mono text-sm font-semibold text-sky-700">
                 {shortAddress(contractAddress)}
               </span>
               <button
                 type="button"
                 onClick={() => copyText('contract', contractAddress)}
-                className="text-slate-400 hover:text-white"
+                className="text-slate-400 hover:text-slate-800"
                 title="Copy địa chỉ"
               >
-                {copiedKey === 'contract' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKey === 'contract' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
               </button>
               <a
                 href={`${network.explorerUrl}/address/${contractAddress}`}
                 target="_blank"
                 rel="noreferrer"
-                className="text-slate-400 hover:text-white"
+                className="text-slate-400 hover:text-slate-800"
                 title="Mở trên Explorer"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             </div>
           ) : (
-            <div className="mt-1.5 text-sm text-amber-300">Chưa gắn contract</div>
+            <div className="mt-1.5 text-sm font-medium text-amber-600">Chưa gắn contract</div>
           )}
         </div>
 
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-400">Tổng TVL trong hợp đồng</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-white">
-            {formatTokenAmount(contractBalance)} <span className="text-xs font-normal text-slate-400">{symbol}</span>
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="text-xs text-slate-500">Tổng TVL trong hợp đồng</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-slate-900">
+            {formatTokenAmount(contractBalance)} <span className="text-xs font-normal text-slate-500">{symbol}</span>
           </div>
         </div>
 
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-slate-400">Tổng số khoản khóa</span>
+            <span className="text-xs text-slate-500">Tổng số khoản khóa</span>
             <button
               type="button"
               onClick={refreshChainData}
               disabled={loadingData}
-              className="text-slate-400 hover:text-cyan-300"
+              className="text-slate-400 hover:text-sky-600"
               title="Làm mới dữ liệu"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingData ? 'animate-spin' : ''}`} />
             </button>
           </div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-white">{lockCount.toString()}</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-slate-900">{lockCount.toString()}</div>
         </div>
       </section>
 
       {/* Main Grid */}
       <div className="mt-6 grid gap-6 lg:grid-cols-12">
         {/* Create Lock Form */}
-        <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-5">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-            <LockIcon className="h-4 w-4 text-cyan-400" />
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-5">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <LockIcon className="h-4 w-4 text-sky-600" />
             Tạo khoản khóa mới
           </h2>
 
           <form onSubmit={handleCreateLock} className="mt-4 space-y-4">
             <div>
               <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-300">Địa chỉ thụ hưởng (Beneficiary)</label>
+                <label className="text-xs font-medium text-slate-700">Địa chỉ thụ hưởng (Beneficiary)</label>
                 {account && (
                   <button
                     type="button"
                     onClick={() => setBeneficiaryInput(account)}
-                    className="text-[11px] text-cyan-400 hover:underline"
+                    className="text-[11px] font-medium text-sky-600 hover:underline"
                   >
                     Dùng ví của tôi
                   </button>
@@ -847,12 +1091,12 @@ export default function App() {
                 value={beneficiaryInput}
                 onChange={(e) => setBeneficiaryInput(e.target.value)}
                 placeholder="0x..."
-                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="text-xs font-medium text-slate-300">Số lượng ({symbol})</label>
+              <label className="text-xs font-medium text-slate-700">Số lượng ({symbol})</label>
               <input
                 type="text"
                 inputMode="decimal"
@@ -860,12 +1104,12 @@ export default function App() {
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
                 placeholder="0.01"
-                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-white focus:border-cyan-500 focus:outline-none"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="text-xs font-medium text-slate-300">Thời gian khóa (giây)</label>
+              <label className="text-xs font-medium text-slate-700">Thời gian khóa (giây)</label>
               <input
                 type="number"
                 min={1}
@@ -873,7 +1117,7 @@ export default function App() {
                 required
                 value={delaySecondsInput}
                 onChange={(e) => setDelaySecondsInput(e.target.value)}
-                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-white focus:border-cyan-500 focus:outline-none"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
               />
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {DELAY_PRESETS.map((preset) => (
@@ -883,8 +1127,8 @@ export default function App() {
                     onClick={() => setDelaySecondsInput(String(preset.seconds))}
                     className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
                       delaySecondsInput === String(preset.seconds)
-                        ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-500/40'
-                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                        ? 'border border-sky-300 bg-sky-50 text-sky-700'
+                        : 'border border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
                     {preset.label}
@@ -892,8 +1136,8 @@ export default function App() {
                 ))}
               </div>
               {previewUnlockSec > 0 && (
-                <p className="mt-2 text-[11px] text-slate-400">
-                  Mở khóa dự kiến: <span className="text-slate-200">{formatTimestamp(previewUnlockSec)}</span>
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Mở khóa dự kiến: <span className="font-medium text-slate-800">{formatTimestamp(previewUnlockSec)}</span>
                 </p>
               )}
             </div>
@@ -901,7 +1145,7 @@ export default function App() {
             <button
               type="submit"
               disabled={Boolean(busyAction) || !contractAddress || contractHasCode === false}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <LockIcon className="h-4 w-4" />
               {busyAction === 'create' ? 'Đang gửi giao dịch...' : `Khóa ${amountInput || '0'} ${symbol}`}
@@ -910,15 +1154,15 @@ export default function App() {
         </section>
 
         {/* Locks List & Lookup */}
-        <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-7">
-          <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
             <button
               type="button"
               onClick={() => setActiveTab('received')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 activeTab === 'received'
-                  ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border border-sky-300 bg-sky-50 text-sky-700'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <ArrowDownLeft className="h-3.5 w-3.5" />
@@ -929,8 +1173,8 @@ export default function App() {
               onClick={() => setActiveTab('created')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 activeTab === 'created'
-                  ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border border-sky-300 bg-sky-50 text-sky-700'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <ArrowUpRight className="h-3.5 w-3.5" />
@@ -941,8 +1185,8 @@ export default function App() {
               onClick={() => setActiveTab('lookup')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 activeTab === 'lookup'
-                  ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-                  : 'text-slate-400 hover:text-white'
+                  ? 'border border-sky-300 bg-sky-50 text-sky-700'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <Search className="h-3.5 w-3.5" />
@@ -960,35 +1204,35 @@ export default function App() {
                     value={lookupIdInput}
                     onChange={(e) => setLookupIdInput(e.target.value)}
                     placeholder="Nhập Lock ID (vd: 1)"
-                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white focus:border-cyan-500 focus:outline-none"
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
                   />
                   <button
                     type="submit"
                     disabled={busyAction === 'lookup'}
-                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700"
+                    className="rounded-lg border border-slate-300 bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-200"
                   >
                     {busyAction === 'lookup' ? 'Đang tìm...' : 'Tra cứu'}
                   </button>
                 </form>
-                {lookupError && <p className="text-xs text-rose-300">{lookupError}</p>}
+                {lookupError && <p className="text-xs text-rose-600">{lookupError}</p>}
                 {lookupResult && renderLockCard(lookupResult)}
               </>
             ) : !account ? (
-              <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-xs text-slate-400">
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 py-10 text-center text-xs text-slate-500">
                 Kết nối ví để xem các khoản khóa gắn với địa chỉ của bạn.
               </div>
             ) : activeTab === 'received' ? (
               receivedLocks.length ? (
                 receivedLocks.map(renderLockCard)
               ) : (
-                <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-xs text-slate-400">
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 py-10 text-center text-xs text-slate-500">
                   Chưa có khoản khóa nào gửi tới ví này.
                 </div>
               )
             ) : createdLocks.length ? (
               createdLocks.map(renderLockCard)
             ) : (
-              <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-xs text-slate-400">
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 py-10 text-center text-xs text-slate-500">
                 Bạn chưa tạo khoản khóa nào trên contract này.
               </div>
             )}
