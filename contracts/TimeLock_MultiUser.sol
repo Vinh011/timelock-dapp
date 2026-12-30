@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 contract TimeLock {
     // ------------------------------------P1 - CẤU TRÚC KHÓA & YÊU CẦU GIA HẠN ------------------------------
+    // Cấu trúc tạo khoản khóa
     struct Lock {
         address owner; // địa chỉ người tạo khóa
         address payable beneficiary; // địa chỉ người thụ hưởng
@@ -11,10 +12,11 @@ contract TimeLock {
         bool withdrawn; // check đã rút hay chưa
     }
 
+    // Cấu trúc yêu cầu gia hạn
     struct ExtensionRequest {
         uint256 extraSeconds; // số giây đề xuất gia hạn thêm
-        uint256 requestId; // ID riêng, tránh phê duyệt nhầm yêu cầu mới
-        bool pending; // check yêu cầu còn đang chờ xử lý hay không
+        uint256 requestId; // ID yêu cầu gia hạn
+        bool pending; // check true là đang chờ, false là đã kết thúc xử lý
     }
 
     // ------------------------------------P2 - KHAI BÁO BIẾN QUẢN LÝ ------------------------------
