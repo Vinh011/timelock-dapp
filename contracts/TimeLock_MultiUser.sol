@@ -2,25 +2,48 @@
 pragma solidity ^0.8.20;
 
 contract TimeLock {
-    // ------------------------------------P1 - CẤU TRÚC KHÓA ------------------------------
+    // ------------------------------------P1 - CẤU TRÚC KHÓA & YÊU CẦU GIA HẠN ------------------------------
     struct Lock {
         address owner; // địa chỉ người tạo khóa
         address payable beneficiary; // địa chỉ người thụ hưởng
-        uint256 amount; // số lượng ETH
-        uint256 unlockTime; // thời gian khóa (giây)
-        bool withdrawn; // check rút hay chưa
+        uint256 amount; // số lượng ETH (Wei)
+        uint256 unlockTime; // thời điểm mở khóa (Unix timestamp, giây)
+        bool withdrawn; // check đã rút hay chưa
     }
+
+    struct ExtensionRequest {
+        uint256 extraSeconds; // số giây đề xuất gia hạn thêm
+        uint256 requestId; // ID riêng, tránh phê duyệt nhầm yêu cầu mới
+        bool pending; // check yêu cầu còn đang chờ xử lý hay không
+    }
+
     // ------------------------------------P2 - KHAI BÁO BIẾN QUẢN LÝ ------------------------------
     uint256 public lockCount; // biến đếm tổng số khoản khóa đã tạo
-    mapping(uint256 => Lock) private locks; // ID khoản khóa -> Thông tin khoản khóa; locks[1] -> Thông tin khoản khóa số 1
-    mapping(address => uint256[]) private createdLocks; // ĐC người dùng -> DS ID khoản khóa họ tạo ra; createdLocks[Vinh] = [1,2,3]
+    mapping(uint256 => Lock) private locks; // ID khoản khóa -> Thông tin khoản khóa; locks[1] -> khoản số 1
+    mapping(address => uint256[]) private createdLocks; // ĐC người dùng -> DS ID khoản khóa họ tạo ra
     mapping(address => uint256[]) private receivedLocks; // ĐC người dùng -> DS ID khoản khóa họ thụ hưởng
+
+    mapping(uint256 => ExtensionRequest) private extensionRequests; // ID khoản khóa -> yêu cầu gia hạn hiện tại
+    uint256 public extensionRequestCount; // biến đếm tổng số yêu cầu gia hạn đã tạo
 
     //-------------------------------------P3 - KHAI BÁO SỰ KIỆN ---------------------------------------
     //LockCreated: Sự kiện tạo khoản khóa
     //Withdrawn: Sự kiện rút tiền
-    //LockExtended: Sự kiện gia hạn thời gian
+    //LockExtended: Sự kiện gia hạn thời gian thành công
     //DepositAdded: Sự kiện nạp thêm ETH
+    //ExtensionRequested: Owner gửi đề xuất gia hạn
+    //ExtensionApproved: Beneficiary duyệt yêu cầu gia hạn
+    //ExtensionRejected: Beneficiary từ chối yêu cầu gia hạn
+    //ExtensionCancelled: Owner hủy yêu cầu gia hạn đang chờ
+    event ExtensionRequested(
+        uint256 indexed lockId,
+        uint256 indexed requestId,
+        uint256 extraSeconds
+    );
+    event ExtensionApproved(uint256 indexed lockId, uint256 indexed requestId);
+    event ExtensionRejected(uint256 indexed lockId, uint256 indexed requestId);
+    event ExtensionCancelled(uint256 indexed lockId, uint256 indexed requestId);
+
     event LockCreated(
         uint256 indexed lockId,
         address indexed owner,
@@ -45,25 +68,23 @@ contract TimeLock {
         uint256 totalAmount
     );
 
-    //-----------------------------------P4 - Hàm createdLock() - Tạo khoản khóa ETH -------------------------------
-
+    //-----------------------------------P4 - Hàm createLock() - Tạo khoản khóa ETH -------------------------------
     function createLock(
         address payable beneficiary,
-        uint256 delaySeconds
+        uint256 delaySeconds // số giây muốn khóa
     ) external payable returns (uint256) {
-        require(msg.value > 0, "No ETH"); // Tiền ETH phải lớn hơn 0
-        require(delaySeconds > 0, "Invalid delay"); // Thời gian khóa phải lơn hơn 0
-        require(beneficiary != address(0), "Invalid beneficiary"); // Địa chỉ người nhận khác 0
-        require(beneficiary != address(this), "Invalid beneficiary"); // Địa chỉ người nhận khác địa chỉ hợp đồng
-        lockCount++; // Tăng ID khoản khóa
+        require(msg.value > 0, "No ETH"); // tiền ETH phải lớn hơn 0
+        require(delaySeconds > 0, "Invalid delay"); // thời gian khóa phải lớn hơn 0
+        require(beneficiary != address(0), "Invalid beneficiary"); // địa chỉ người nhận khác 0
+        require(beneficiary != address(this), "Invalid beneficiary"); // địa chỉ người nhận khác địa chỉ hợp đồng
+        lockCount++; // tăng ID khoản khóa
 
-        // Sổ cái locks theo mã số lockCount
-        // locks: Mapping lưu thông tin khoản khóa
-        // owner: msg.sender: Lưu địa chỉ người gọi hàm làm chủ sở hữu khoản khóa
-        // beneficiary: benefiary: Lưu địa chỉa người thụ hưởng đc chuyền vào khi gọi hàm
-        // amount: msg.value: Lưu số ETH mà người dùng gửi vào hợp đồng
-        // unlockTime: Thời gian khóa
-        // withdrawn: Đánh dấu khoản khóa chưa được rút
+        // Lưu thông tin khoản khóa vào mapping locks theo mã lockCount
+        // owner: msg.sender -> người tạo khoản khóa
+        // beneficiary -> người thụ hưởng được truyền vào
+        // amount: msg.value -> số ETH gửi kèm (Wei)
+        // unlockTime -> thời điểm block hiện tại + delaySeconds
+        // withdrawn -> mặc định false (chưa rút)
         locks[lockCount] = Lock({
             owner: msg.sender,
             beneficiary: beneficiary,
@@ -72,17 +93,8 @@ contract TimeLock {
             withdrawn: false
         });
 
-        // Lưu danh sách người tạo
-        // createdLocks: Mapping lưu danh sách khoản khóa do từng người tạo
-        // msg.sender: Địa chỉ người tạo
-        // .push(): Thêm phần tử vào cuối mảng
-        // lockCount: ID khoản khóa vừa tạo
-
-        // Lưu danh sách người thụ hưởng
-        // beneficiary: Địa chỉ người thụ hưởng
-        // locks[lockCount].unlockTime: Truy vấn lockTime
-        createdLocks[msg.sender].push(lockCount);
-        receivedLocks[beneficiary].push(lockCount);
+        createdLocks[msg.sender].push(lockCount); // thêm ID vào DS khoản đã tạo của Owner
+        receivedLocks[beneficiary].push(lockCount); // thêm ID vào DS khoản thụ hưởng của Beneficiary
         emit LockCreated(
             lockCount,
             msg.sender,
@@ -94,83 +106,150 @@ contract TimeLock {
     }
 
     // ---------------------------------- Hàm withdraw() - Rút ETH -----------------------------
-
     function withdraw(uint256 lockId) external {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // lockID phải lớn hơn 0 và nhỏ hơn tổng lockID
-        Lock storage item = locks[lockId]; // Tạo tham chiếu lockID, gán biến item
-        require(msg.sender == item.beneficiary, "Not beneficiary"); // người gọi hàm = địa chỉ người thụ hưởng
-        require(block.timestamp >= item.unlockTime, "Still locked"); // Thời gian hiện tại phải >= thời gian khóa
-        require(!item.withdrawn, "Already withdrawn"); // nếu chưa false thì đc rút
-        item.withdrawn = true; // gán lại = true là đã rút
-        (bool success, ) = item.beneficiary.call{value: item.amount}(""); // thực hiện call hàm cấp thấp đến địa chỉ nhận,
-        // {value: item.amount}: gửi lượng ETH bằng số tiền đang khóa
-        // success: biến Boolean cho biết thao tác gọi thành công hay thất bại
-        require(success, "Transfer failed"); // Kiểm tra biến success, đúng thì qua, sai thì failed
-        emit Withdrawn(lockId, item.beneficiary, item.amount); // Ghi nhận sự kiện rút tiền thành công
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // lockId phải từ 1 đến lockCount
+        Lock storage item = locks[lockId]; // tạo tham chiếu trực tiếp tới khoản khóa trong storage
+        require(msg.sender == item.beneficiary, "Not beneficiary"); // người gọi phải là người thụ hưởng
+        require(block.timestamp >= item.unlockTime, "Still locked"); // thời gian hiện tại phải >= thời điểm mở khóa
+        require(!item.withdrawn, "Already withdrawn"); // chưa rút mới được rút
+        item.withdrawn = true; // cập nhật trạng thái trước khi chuyển ETH (chuẩn CEI chống reentrancy)
+        (bool success, ) = item.beneficiary.call{value: item.amount}(""); // gửi toàn bộ ETH của khoản khóa bằng call
+        require(success, "Transfer failed"); // nếu gửi lỗi thì hoàn tác toàn bộ giao dịch
+        emit Withdrawn(lockId, item.beneficiary, item.amount); // phát sự kiện rút tiền thành công
     }
 
-    //----------------------------------Hàm getLockStatus - Kiểm tra trạng thái khóa--------------------
-
+    //---------------------------------- Hàm getLockStatus() - Kiểm tra trạng thái khóa --------------------
     function getLockStatus(
         uint256 lockId
     ) external view returns (string memory) {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID");
-        if (locks[lockId].withdrawn) return "WITHDRAWN"; // nếu đã rút thì trả về WITHDRAWN
-        if (block.timestamp >= locks[lockId].unlockTime) return "UNLOCKED"; // nếu thời gian hiện tại lớn hơn thời gian khóa thì UNLOCKED
-        return "LOCKED";
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID hợp lệ
+        if (locks[lockId].withdrawn) return "WITHDRAWN"; // đã rút thì trả về WITHDRAWN
+        if (block.timestamp >= locks[lockId].unlockTime) return "UNLOCKED"; // hết hạn chưa rút thì UNLOCKED
+        return "LOCKED"; // chưa đến hạn thì LOCKED
     }
 
-    // ----------------------------- Hàm extendLock() - Gia hạn khóa ------------------------
-    function extendLock(uint256 lockId, uint256 extraSeconds) external {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // Check ID khoản khóa
-        Lock storage item = locks[lockId]; // Tạo biến tham chiếu đến khóa cần gia hạn
-        require(msg.sender == item.owner, "Not owner"); // check xem có phải người tạo ko
-        require(!item.withdrawn, "Already withdrawn"); // check xem đã đc rút chưa, nếu chưa mới đc gia hạn
-        require(block.timestamp < item.unlockTime, "Lock expired"); // check xem còn hạn khóa không
-        require(extraSeconds > 0, "Invalid extension"); // gia hạn thời gian khóa phải lớn hơn 0
-        uint256 oldUnlockTime = item.unlockTime; // thời gian hiện tại lưu vào khóa cũ
-        item.unlockTime += extraSeconds; // thời gian hiện tại = thời gian hiện tại + thời gian thêm
-        emit LockExtended(lockId, oldUnlockTime, item.unlockTime); // ghi/phát sự kiện
+    // ----------------------------- Hàm requestExtension() - Owner đề xuất gia hạn ------------------------
+    function requestExtension(uint256 lockId, uint256 extraSeconds) external {
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID khoản khóa
+        Lock storage item = locks[lockId]; // tạo tham chiếu đến khóa cần gia hạn
+        require(msg.sender == item.owner, "Not owner"); // check xem có phải người tạo không
+        require(!item.withdrawn, "Already withdrawn"); // chưa rút mới được đề xuất
+        require(block.timestamp < item.unlockTime, "Lock expired"); // phải còn hạn khóa mới được gia hạn
+        require(extraSeconds > 0, "Invalid extension"); // số giây gia hạn phải lớn hơn 0
+        require(
+            extraSeconds <= type(uint256).max - item.unlockTime,
+            "Extension overflow"
+        ); // tránh phép cộng bị tràn uint256
+        require(!extensionRequests[lockId].pending, "Request already pending"); // mỗi khoản chỉ có 1 yêu cầu đang chờ
+        extensionRequestCount++; // tăng bộ đếm để cấp requestId mới
+        extensionRequests[lockId] = ExtensionRequest(
+            extraSeconds,
+            extensionRequestCount,
+            true
+        ); // lưu đề xuất; chưa đổi unlockTime
+        emit ExtensionRequested(lockId, extensionRequestCount, extraSeconds); // phát sự kiện đề xuất gia hạn
+    }
+
+    // ----------------------------- Hàm approveExtension() - Beneficiary duyệt gia hạn ------------------------
+    function approveExtension(uint256 lockId, uint256 requestId) external {
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID khoản khóa
+        Lock storage item = locks[lockId]; // tham chiếu đến thông tin khoản khóa
+        ExtensionRequest storage req = extensionRequests[lockId]; // tham chiếu đến yêu cầu gia hạn
+        require(msg.sender == item.beneficiary, "Not beneficiary"); // chỉ Beneficiary mới có quyền duyệt
+        require(!item.withdrawn, "Already withdrawn"); // chưa rút mới được duyệt
+        require(block.timestamp < item.unlockTime, "Lock expired"); // khoản khóa phải chưa hết hạn
+        require(req.pending, "No pending request"); // phải có yêu cầu đang chờ xử lý
+        require(req.requestId == requestId, "Request ID mismatch"); // khớp đúng requestId, tránh duyệt nhầm
+        uint256 oldUnlockTime = item.unlockTime; // lưu lại mốc mở khóa cũ để emit event
+        item.unlockTime += req.extraSeconds; // cộng thêm thời gian khóa sau khi Beneficiary đồng ý
+        req.pending = false; // đóng yêu cầu để không duyệt lại lần 2
+        emit ExtensionApproved(lockId, requestId); // phát sự kiện đã duyệt yêu cầu
+        emit LockExtended(lockId, oldUnlockTime, item.unlockTime); // phát sự kiện mốc mở khóa cũ -> mới
+    }
+
+    // ----------------------------- Hàm rejectExtension() - Beneficiary từ chối gia hạn ------------------------
+    function rejectExtension(uint256 lockId, uint256 requestId) external {
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID khoản khóa
+        require(msg.sender == locks[lockId].beneficiary, "Not beneficiary"); // chỉ Beneficiary mới được từ chối
+        ExtensionRequest storage req = extensionRequests[lockId]; // tham chiếu đến yêu cầu gia hạn
+        require(req.pending, "No pending request"); // phải có yêu cầu đang chờ
+        require(req.requestId == requestId, "Request ID mismatch"); // check đúng requestId
+        req.pending = false; // đóng yêu cầu, unlockTime giữ nguyên
+        emit ExtensionRejected(lockId, requestId); // phát sự kiện từ chối gia hạn
+    }
+
+    // ----------------------------- Hàm cancelExtension() - Owner hủy đề xuất gia hạn ------------------------
+    function cancelExtension(uint256 lockId, uint256 requestId) external {
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID khoản khóa
+        require(msg.sender == locks[lockId].owner, "Not owner"); // chỉ Owner mới được hủy đề xuất của mình
+        ExtensionRequest storage req = extensionRequests[lockId]; // tham chiếu đến yêu cầu gia hạn
+        require(req.pending, "No pending request"); // phải có yêu cầu đang chờ
+        require(req.requestId == requestId, "Request ID mismatch"); // check đúng requestId
+        req.pending = false; // đóng yêu cầu, unlockTime giữ nguyên
+        emit ExtensionCancelled(lockId, requestId); // phát sự kiện hủy đề xuất
+    }
+
+    // ----------------------------- Hàm getExtensionRequest() - Xem yêu cầu gia hạn ------------------------
+    function getExtensionRequest(
+        uint256 lockId
+    )
+        external
+        view
+        returns (uint256 extraSeconds, uint256 requestId, bool pending)
+    {
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID khoản khóa
+        ExtensionRequest storage req = extensionRequests[lockId]; // tham chiếu đến yêu cầu gia hạn
+        return (
+            req.extraSeconds,
+            req.requestId,
+            req.pending &&
+                !locks[lockId].withdrawn &&
+                block.timestamp < locks[lockId].unlockTime // hết hạn hoặc đã rút thì coi như không còn pending
+        );
     }
 
     // --------------------------- Hàm depositMore() - Nạp thêm ETH ---------------------------
     function depositMore(uint256 lockId) external payable {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check lockID
-        Lock storage item = locks[lockId]; // Lấy thông tin khoản khóa từ mapping và tạo biến tham chiếu item
-        require(msg.sender == item.owner, "Not owner"); // check xem người gọi có phải người tạo không
-        require(!item.withdrawn, "Already withdrawn"); // check xem khoản khóa đã được rút chưa
-        require(block.timestamp < item.unlockTime, "Lock expired"); // check thời gian hiện tại phải nhỏ hơn thời gian khóa
-        require(msg.value > 0, "No ETH"); // số tiền ETH phải lớn hơn 0
-        item.amount += msg.value; // số ETH hiện tại + số ETH mới
-        emit DepositAdded(lockId, msg.sender, msg.value, item.amount); // ghi/phát sự kiện
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check lockId
+        Lock storage item = locks[lockId]; // lấy thông tin khoản khóa từ mapping
+        require(msg.sender == item.owner, "Not owner"); // check người gọi có phải Owner không
+        require(!item.withdrawn, "Already withdrawn"); // check khoản khóa đã rút chưa
+        require(block.timestamp < item.unlockTime, "Lock expired"); // phải còn hạn khóa mới nạp thêm được
+        require(msg.value > 0, "No ETH"); // số tiền gửi thêm phải lớn hơn 0
+        item.amount += msg.value; // cộng thêm ETH vào khoản hiện có, không đổi ID/Beneficiary/hạn
+        emit DepositAdded(lockId, msg.sender, msg.value, item.amount); // phát sự kiện nạp thêm
     }
 
     // ------------------------ Hàm getLock() - Xem thông tin khoản khóa ------------------
-    // Lock memory: Trả về cấu trúc Lock trong bộ nhớ tạm
+    // Lock memory: trả về bản sao cấu trúc Lock trong bộ nhớ tạm
     function getLock(uint256 lockId) external view returns (Lock memory) {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // Check ID hợp lệ
-        return locks[lockId]; // Tra về thông tin khoản khóa có ID tương ứng
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID hợp lệ
+        return locks[lockId]; // trả về thông tin khoản khóa có ID tương ứng
     }
 
+    // ----------------------- Hàm remainingTime() - Kiểm tra thời gian còn lại --------------------
     function remainingTime(uint256 lockId) external view returns (uint256) {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID");
-        if (block.timestamp >= locks[lockId].unlockTime) return 0;
-        return locks[lockId].unlockTime - block.timestamp;
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check ID
+        if (block.timestamp >= locks[lockId].unlockTime) return 0; // hết hạn thì trả 0, tránh trừ âm
+        return locks[lockId].unlockTime - block.timestamp; // thời điểm mở khóa - thời gian hiện tại
     }
 
+    // -------------------------- Hàm getBalance() - Kiểm tra số ETH còn khóa ---------------
     function getBalance(uint256 lockId) external view returns (uint256) {
-        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID");
-        if (locks[lockId].withdrawn) return 0;
-        return locks[lockId].amount;
+        require(lockId > 0 && lockId <= lockCount, "Invalid lock ID"); // check lockId
+        if (locks[lockId].withdrawn) return 0; // đã rút thì trả về 0
+        return locks[lockId].amount; // chưa rút thì trả về số ETH trong khoản khóa
     }
 
+    // -------------------------- Hàm getUserLocks() - Xem danh sách khoản khóa của người dùng ---------
     function getUserLocks(
-        address user
+        address user // địa chỉ ví cần tra cứu
     ) external view returns (uint256[] memory, uint256[] memory) {
-        return (createdLocks[user], receivedLocks[user]);
+        return (createdLocks[user], receivedLocks[user]); // mảng 1: đã tạo; mảng 2: thụ hưởng (giữ cả lịch sử)
     }
 
+    // --------------------- Hàm getContractBalance() - Xem số dư Smart Contract ------
     function getContractBalance() external view returns (uint256) {
-        return address(this).balance;
+        return address(this).balance; // lấy tổng số dư ETH thực tế của hợp đồng (Wei)
     }
 }
